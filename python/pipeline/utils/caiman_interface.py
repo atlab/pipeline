@@ -60,7 +60,8 @@ def extract_masks(scan, mmap_scan, num_components=200, num_background_components
                   merge_threshold=0.8, init_on_patches=True, init_method='greedy_roi',
                   soma_diameter=(14, 14), snmf_alpha=None, patch_size=(50, 50),
                   proportion_patch_overlap=0.2, num_components_per_patch=5,
-                  num_processes=8, num_pixels_per_process=5000, fps=15, init_tsub=None):
+                  num_processes=8, num_pixels_per_process=5000, fps=15, init_tsub=None,
+                  mean_subtracted_r=False):
     """ Extract masks from multi-photon scans using CNMF.
 
     Uses constrained non-negative matrix factorization to find spatial components (masks)
@@ -98,6 +99,9 @@ def extract_masks(scan, mmap_scan, num_components=200, num_background_components
     :param fps: Frame rate. Used for temporal downsampling and to remove bad components.
     :param int init_tsub: Temporal downsampling factor for component initialization. If
         None, use the legacy fps-derived value.
+    :param bool mean_subtracted_r: If True, the final filter's spatial correlation r is computed
+        on each candidate's event image minus the scan's mean image (mean_subtracted_r_values)
+        instead of on the event image itself; the thresholds are unchanged.
 
     :returns: Weighted masks (image_height x image_width x num_components). Inferred
         location of each component.
@@ -239,9 +243,17 @@ def extract_masks(scan, mmap_scan, num_components=200, num_background_components
 
     # Removing bad components (more stringent criteria)
     log('Removing bad components...')
-    good_indices, _ = components_evaluation.estimate_components_quality(C + YrA, scan, A,
-        C, b, f, final_frate=fps, r_values_min=0.8, fitness_min=-40, fitness_delta_min=-40,
-        dview=pool)
+    if mean_subtracted_r:
+        _, _, fitness_raw, fitness_delta, _ = components_evaluation.estimate_components_quality(
+            C + YrA, scan, A, C, b, f, final_frate=fps, r_values_min=0.8, fitness_min=-40,
+            fitness_delta_min=-40, return_all=True, dview=pool)
+        r_values = mean_subtracted_r_values(mmap_scan, A, C, fps, pool=pool)
+        good_indices = np.where((r_values >= 0.8) | (np.asarray(fitness_raw) < -40) |
+                                (np.asarray(fitness_delta) < -40))[0]
+    else:
+        good_indices, _ = components_evaluation.estimate_components_quality(C + YrA, scan, A,
+            C, b, f, final_frate=fps, r_values_min=0.8, fitness_min=-40, fitness_delta_min=-40,
+            dview=pool)
     A = A.toarray()[:, good_indices]
     C = C[good_indices]
     YrA = YrA[good_indices]
@@ -404,6 +416,78 @@ def _rank1_NMF(scan, trace, num_iterations=5):
         mask  = mask * np.sum(mask) / np.sum(mask ** 2)
         trace = np.average(scan.reshape(-1, num_frames), weights=mask.ravel(), axis=0)
     return mask, trace
+
+
+
+def mean_subtracted_r_values(mmap_scan, A, C, fps, pool=None, subtract_mean=True, Npeaks=10,
+                      Athresh=0.1, thresh_C=0.3, num_traces_per_group=20):
+    """ CaImAn's spatial correlation r of each component, on its event image minus the scan's
+    mean image.
+
+    r correlates a footprint with the scan averaged over the component's peak frames (its event
+    image). Where resting fluorescence is bright and transients are small relative to it (GCaMP8s
+    and its neuropil), that image is mostly resting light, so active somata get low r and fail
+    the final filter. Subtracting the mean image leaves the change during the events.
+
+    Mirrors components_evaluation.estimate_components_quality with a memory-mapped scan:
+    components in groups of num_traces_per_group (overlapping components' peak frames removed
+    only within a group), its Npeaks, Athresh and thresh_C, and its peak window from fps. With
+    subtract_mean=False it reproduces CaImAn's r.
+
+    :param np.memmap mmap_scan: Memory mapped scan (num_pixels x num_frames), pixels in F order.
+    :param A: Spatial components (num_pixels x num_components), dense or sparse.
+    :param np.array C: Temporal components (num_components x num_frames).
+    :param float fps: Frame rate, for the window around each peak.
+    :param pool: Optional multiprocessing pool; workers reload the memory mapped scan by name.
+
+    :returns: r of every component (num_components).
+    """
+    from scipy.sparse import csc_matrix
+    A = csc_matrix(A)
+    num_components = A.shape[1]
+    starts = range(0, num_components, num_traces_per_group)
+    params = [(mmap_scan.filename if pool is not None else mmap_scan,
+               A[:, s:s + num_traces_per_group], C[s:s + num_traces_per_group], fps,
+               subtract_mean, Npeaks, Athresh, thresh_C) for s in starts]
+    mapper = pool.map if pool is not None else map
+    results = mapper(_mean_subtracted_r_group, params)
+    r_values = np.concatenate([np.asarray(r, dtype=float) for r in results]) if num_components else np.zeros(0)
+    return r_values
+
+
+def _mean_subtracted_r_group(params):
+    """ r of one group of components (classify_components_ep with the mean image subtracted)."""
+    import scipy.stats
+    from scipy.sparse import csc_matrix
+    Y, A, C, fps, subtract_mean, Npeaks, Athresh, thresh_C = params
+    if isinstance(Y, str):
+        import caiman as cm
+        Y, _, _ = cm.load_memmap(Y)
+    A, C = csc_matrix(A), np.asarray(C)
+    tB = np.minimum(-2, np.floor(-5. / 30 * fps))
+    tA = np.maximum(5, np.ceil(25. / 30 * fps))
+    norms = np.sqrt(np.array(A.power(2).sum(0)))
+    overlap = (A.T * A).toarray() / np.outer(norms, norms.T) - np.eye(A.shape[1])
+    peaks = components_evaluation.find_activity_intervals(C, Npeaks=Npeaks, tB=tB, tA=tA, thres=thresh_C)
+    r_values = np.zeros(A.shape[1])
+    for i in range(A.shape[1]):
+        if peaks[i] is None:
+            continue
+        footprint = A[:, i].toarray().flatten()
+        footprint[np.isnan(footprint)] = np.nanmean(footprint)
+        frames = set(peaks[i])
+        for j in np.where(overlap[:, i] > Athresh)[0]:
+            if peaks[j] is not None:
+                frames = frames - set(peaks[j])
+        frames = np.array(sorted(frames if frames else set(peaks[i]))).astype(int)
+        pixels = np.where(footprint > 0)[0]
+        movie = np.array(Y[pixels, :])
+        movie[np.isnan(movie)] = np.nanmean(movie)
+        event = np.mean(movie[:, frames], axis=-1)
+        if subtract_mean:
+            event = event - np.mean(movie, axis=-1)
+        r_values[i] = scipy.stats.pearsonr(event, footprint[pixels])[0]
+    return r_values
 
 
 def deconvolve(trace, AR_order=2, fudge_factor=0.96):
